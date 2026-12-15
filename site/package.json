@@ -9,6 +9,6 @@
     "deploy": "bun run build && wrangler deploy"
   },
   "devDependencies": {
-    "wrangler": "^4.169.1"
+    "wrangler": "^4.173.1"
   }
 }

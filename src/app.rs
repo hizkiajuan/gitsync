@@ -2528,6 +2528,11 @@ fn install_dark_palette(cx: &mut App) {
         let mut config = (*theme.light_theme).clone();
         config.name = LIGHT_PALETTE_NAME.into();
         config.font_size = Some(crate::ui::REM_SIZE);
+        // The default status colors are too pale for small text on white.
+        config.colors.success = Some("#16a34a".into());
+        config.colors.warning = Some("#a16207".into());
+        config.colors.danger = Some("#dc2626".into());
+        config.colors.info = Some("#0284c7".into());
         theme.light_theme = std::rc::Rc::new(config);
     }
     if theme.dark_theme.name.as_ref() == DARK_PALETTE_NAME {

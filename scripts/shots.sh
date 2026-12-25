@@ -22,12 +22,14 @@ subprocess.run(["git","-c","user.name=D","-c","user.email=d@example.com","-C",w,
 g("blog","worktree","remove",w)
 PY
 for theme in Dark Light; do
+  name=status-page; [ $theme = Light ] && name=api-gateway
+  export GITSYNC_DEBUG_SELECT=$name
   python3 - "$config" "$theme" <<'PY'
 import json,sys
 p,t=sys.argv[1:]; c=json.load(open(p)); c.setdefault("settings",{})["theme"]=t; json.dump(c,open(p,"w"))
 PY
-  for target in panel panel:local settings; do
-    HOME=$demo/home GITSYNC_DEBUG_OPEN=$target GITSYNC_DEBUG_PIN=1 dist/GitSync.app/Contents/MacOS/gitsync 2>"$out/$theme-$target.log" &
+  for target in panel panel:remote:build-box settings; do
+    HOME=$demo/home GITSYNC_DEBUG_OPEN=$target GITSYNC_DEBUG_PIN=1 dist/GitSync.app/Contents/MacOS/gitsync 2>"$out/$theme-$(printf %s "$target" | tr : -).log" &
     pid=$!
     sleep 14
     screencapture -x "$out/$theme-$(printf %s "$target" | tr : -).png"

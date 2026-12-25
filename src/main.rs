@@ -207,7 +207,17 @@ fn debug_open_window(model: &gpui_kit::Entity<AppModel>, cx: &mut gpui_kit::App)
             // panel closes itself when it is not active.
             macos::activate_application();
             match cx.global::<StatusItemController>().anchor() {
-                Some(anchor) => panel::show_repository(anchor, model, None, cx),
+                Some(anchor) => {
+                    let selected = std::env::var("GITSYNC_DEBUG_SELECT").ok().and_then(|name| {
+                        model
+                            .read(cx)
+                            .repositories
+                            .iter()
+                            .find(|row| row.record.display_name() == name)
+                            .map(|row| row.record.id)
+                    });
+                    panel::show_repository(anchor, model, selected, cx)
+                }
                 None => eprintln!("GITSYNC_DEBUG_OPEN: the status item has no window yet"),
             }
         }

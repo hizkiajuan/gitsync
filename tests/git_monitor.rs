@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use gitsync::domain::{ErrorKind, Freshness, RepositoryIssue, StaleReason, SynchronizationState};
-use gitsync::git::{CancellationToken, FetchMode, RefreshOptions, refresh_repository};
+use gitsync::git::{
+    CancellationToken, FetchMode, RefreshOptions, refresh_remote_repository, refresh_repository,
+};
 use tempfile::TempDir;
 
 struct Fixture {
@@ -237,6 +239,125 @@ fn failed_fetch_preserves_matching_last_known_state_and_recovers() {
     );
     assert!(matches!(recovered.freshness, Freshness::Fresh { .. }));
     assert_eq!(recovered.issue, None);
+}
+
+#[test]
+fn commits_made_while_the_remote_is_away_still_need_a_push() {
+    let fixture = Fixture::new("monitored");
+    let fresh = fixture.refresh(None);
+    fs::rename(
+        &fixture.remote,
+        fixture.remote.with_extension("unavailable"),
+    )
+    .expect("remote should be moved aside");
+    commit_file(&fixture.monitored, "local.txt", "local\n", "local-only");
+
+    let stale = fixture.refresh(Some(&fresh));
+
+    assert_eq!(
+        stale.synchronization,
+        Some(SynchronizationState::Ahead { count: 1 })
+    );
+    assert!(matches!(
+        stale.issue,
+        Some(RepositoryIssue::FetchFailed { .. })
+    ));
+}
+
+#[test]
+fn an_unreachable_computer_keeps_the_last_known_state() {
+    let fixture = Fixture::new("monitored");
+    let fresh = fixture.refresh(None);
+    let check = |previous| {
+        refresh_remote_repository(
+            "gitsync.invalid",
+            &fixture.monitored,
+            &allowed_options(),
+            previous,
+            &CancellationToken::default(),
+        )
+    };
+
+    let away = check(Some(&fresh));
+    assert_eq!(away.branch, fresh.branch);
+    assert_eq!(away.synchronization, fresh.synchronization);
+    assert_eq!(
+        away.freshness.last_successful_fetch_at(),
+        fresh.freshness.last_successful_fetch_at()
+    );
+    for snapshot in [away, check(None)] {
+        assert!(matches!(
+            snapshot.issue,
+            Some(RepositoryIssue::FetchFailed {
+                kind: ErrorKind::NetworkUnavailable,
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
+fn a_check_never_runs_programs_named_by_the_repository() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fixture = Fixture::new("monitored");
+    let marker = fixture._temp.path().join("ran");
+    let hooks = fixture._temp.path().join("hooks");
+    fs::create_dir(&hooks).expect("hooks folder should be created");
+    for name in ["monitor", "reference-transaction", "post-index-change"] {
+        let program = hooks.join(name);
+        fs::write(
+            &program,
+            format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        )
+        .expect("program should be written");
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755))
+            .expect("program should be executable");
+    }
+    commit_file(
+        &fixture.second_clone,
+        "remote.txt",
+        "remote\n",
+        "remote-only",
+    );
+    git(Some(&fixture.second_clone), ["push", "origin", "main"]);
+    git_with_paths(
+        Some(&fixture.monitored),
+        ["config", "core.hooksPath"],
+        [&hooks],
+    );
+    git_with_paths(
+        Some(&fixture.monitored),
+        ["config", "core.fsmonitor"],
+        [&hooks.join("monitor")],
+    );
+
+    let snapshot = fixture.refresh(None);
+
+    assert_eq!(
+        snapshot.synchronization,
+        Some(SynchronizationState::Behind { count: 1 })
+    );
+    assert!(!marker.exists(), "a program from the repository ran");
+}
+
+#[test]
+fn a_renamed_file_that_is_not_staged_counts_as_a_change() {
+    let fixture = Fixture::new("monitored");
+    fs::rename(
+        fixture.monitored.join("tracked.txt"),
+        fixture.monitored.join("renamed.txt"),
+    )
+    .expect("tracked file should be renamed");
+    git(
+        Some(&fixture.monitored),
+        ["add", "--intent-to-add", "renamed.txt"],
+    );
+
+    let snapshot = fixture.refresh(None);
+
+    assert_eq!(snapshot.issue, None);
+    assert_eq!(snapshot.working_tree.modified, 1);
 }
 
 #[test]

@@ -13,6 +13,17 @@ const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const TERMINATION_GRACE: Duration = Duration::from_millis(100);
 const DEFAULT_OUTPUT_LIMIT: usize = 256 * 1024;
 
+/// Settings for every command inside a repository. A repository's own
+/// configuration can name programs that Git then runs, so a check must not
+/// start its file system monitor or its hooks. A fetch must not start Git's
+/// background maintenance, which rewrites object files.
+const REPOSITORY_CONFIG: [&str; 4] = [
+    "core.fsmonitor=false",
+    "core.hooksPath=/dev/null",
+    "maintenance.auto=false",
+    "gc.auto=0",
+];
+
 #[derive(Clone, Debug, Default)]
 pub struct CancellationToken {
     cancelled: Arc<AtomicBool>,
@@ -72,6 +83,14 @@ impl CommandRunner {
         }
     }
 
+    /// The same runner, accepting up to `output_limit` bytes of output.
+    pub fn with_output_limit(&self, output_limit: usize) -> Self {
+        Self {
+            output_limit,
+            ..self.clone()
+        }
+    }
+
     pub fn is_remote(&self) -> bool {
         self.ssh_destination.is_some()
     }
@@ -95,6 +114,9 @@ impl CommandRunner {
             let mut command = Command::new(&self.executable);
             if let Some(working_tree) = working_tree {
                 command.arg("-C").arg(working_tree);
+                for setting in REPOSITORY_CONFIG {
+                    command.args(["-c", setting]);
+                }
             }
             command.args(arguments);
             command
@@ -238,7 +260,9 @@ impl CommandRunner {
 /// forwards from the user's SSH config are never needed. Clearing them avoids
 /// "cannot listen to port" noise when a configured local forward collides on
 /// this Mac. A shared control connection lets the several commands of one
-/// refresh reuse a single SSH session instead of opening one each.
+/// refresh reuse a single SSH session instead of opening one each. The alive
+/// checks close that connection when the network behind it is gone, for example
+/// after sleep, so later checks do not wait on a dead one.
 fn ssh_command(destination: &str) -> Command {
     let mut command = Command::new("/usr/bin/ssh");
     command.args([
@@ -248,6 +272,10 @@ fn ssh_command(destination: &str) -> Command {
         "ConnectionAttempts=1",
         "-o",
         "ClearAllForwardings=yes",
+        "-o",
+        "ServerAliveInterval=5",
+        "-o",
+        "ServerAliveCountMax=3",
     ]);
     if let Some(directory) = control_directory() {
         let mut control_path = directory.as_os_str().to_owned();
@@ -314,6 +342,10 @@ fn remote_git_command(
     if let Some(working_tree) = working_tree {
         parts.push(OsString::from("-C"));
         parts.push(shell_quote(working_tree.as_os_str()));
+        for setting in REPOSITORY_CONFIG {
+            parts.push(OsString::from("-c"));
+            parts.push(OsString::from(setting));
+        }
     }
     parts.extend(
         arguments
@@ -475,7 +507,7 @@ mod tests {
         assert_eq!(
             command,
             OsString::from(
-                "env GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0 LC_ALL=C LANG=C 'git' -C '/srv/project'\"'\"'s copy' 'status' '--porcelain=v1'"
+                "env GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0 LC_ALL=C LANG=C 'git' -C '/srv/project'\"'\"'s copy' -c core.fsmonitor=false -c core.hooksPath=/dev/null -c maintenance.auto=false -c gc.auto=0 'status' '--porcelain=v1'"
             )
         );
     }

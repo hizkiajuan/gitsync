@@ -189,6 +189,10 @@ Uncommitted files are shown separately and never count as commits to push.
 Background checks set `GIT_OPTIONAL_LOCKS=0`, so `git status` never takes
 `index.lock` and cannot collide with your own commits.
 
+A repository's own Git configuration can name programs for Git to run. GitSync turns off its hooks and its file system monitor for every check, and a fetch never starts Git's background maintenance or fetches submodules.
+
+When the remote cannot be reached, GitSync counts your commits against the last fetched upstream, so new local commits still show as **Push**. When an SSH computer cannot be reached, its repositories keep their last known status and turn gray.
+
 The panel uses six states:
 
 - **Action** (amber): commits to push or pull, or a diverged branch. Known

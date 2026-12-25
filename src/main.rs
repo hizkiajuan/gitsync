@@ -238,5 +238,11 @@ fn debug_open_window(model: &gpui_kit::Entity<AppModel>, cx: &mut gpui_kit::App)
         }
         _ => {}
     };
-    cx.spawn(async move |cx| cx.update(open)).detach();
+    cx.spawn(async move |cx| {
+        cx.background_executor()
+            .timer(std::time::Duration::from_secs(4))
+            .await;
+        cx.update(open)
+    })
+    .detach();
 }

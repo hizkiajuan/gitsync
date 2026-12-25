@@ -163,6 +163,19 @@ impl PullRequestSummary {
     }
 }
 
+/// A branch that is not checked out, with commits that are on no remote.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct UnpushedBranch {
+    pub name: String,
+    pub commits: u32,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct StashSummary {
+    pub count: u32,
+    pub newest_at: SystemTime,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RepositorySnapshot {
     pub root: Option<PathBuf>,
@@ -177,6 +190,11 @@ pub struct RepositorySnapshot {
     /// or no lookup has succeeded yet.
     #[serde(default)]
     pub pull_requests: Option<PullRequestSummary>,
+    /// Most commits first. Empty when the user turned the lookup off.
+    #[serde(default)]
+    pub other_branches: Vec<UnpushedBranch>,
+    #[serde(default)]
+    pub stashes: Option<StashSummary>,
 }
 
 impl Default for RepositorySnapshot {
@@ -191,11 +209,20 @@ impl Default for RepositorySnapshot {
             freshness: Freshness::Unchecked,
             issue: None,
             pull_requests: None,
+            other_branches: Vec::new(),
+            stashes: None,
         }
     }
 }
 
 impl RepositorySnapshot {
+    /// Commits on other branches that are on no remote.
+    pub fn other_branch_commits(&self) -> u32 {
+        self.other_branches
+            .iter()
+            .fold(0, |total, branch| total.saturating_add(branch.commits))
+    }
+
     pub fn has_same_comparison(&self, other: &Self) -> bool {
         self.root == other.root && self.branch == other.branch && self.upstream == other.upstream
     }

@@ -370,6 +370,7 @@ impl SettingsView {
         let fetch_enabled = model_ref.fetch_enabled();
         let refresh_interval = model_ref.refresh_interval_seconds();
         let refresh_on_wake = model_ref.refresh_on_wake();
+        let check_other_branches = model_ref.check_other_branches();
         let notifications_enabled = model_ref.notifications_enabled();
         let notify_on_push = model_ref.notify_on_push();
         let theme = model_ref.theme_preference();
@@ -450,6 +451,24 @@ impl SettingsView {
                                 move |enabled, _, cx| {
                                     model.update(cx, |model, cx| {
                                         model.set_refresh_on_wake(*enabled, cx)
+                                    });
+                                }
+                            })
+                            .into_any_element(),
+                        cx,
+                    ),
+                    setting_row(
+                        "Look at other branches",
+                        "Finds commits on branches you are not on, and stashes. Only reads.",
+                        Switch::new("check-other-branches")
+                            .small()
+                            .checked(check_other_branches)
+                            .accessibility_label("Look at other branches and stashes")
+                            .on_click({
+                                let model = model.clone();
+                                move |enabled, _, cx| {
+                                    model.update(cx, |model, cx| {
+                                        model.set_check_other_branches(*enabled, cx)
                                     });
                                 }
                             })

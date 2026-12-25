@@ -34,6 +34,8 @@ pub struct Settings {
     /// default: those commits are the user's own, so the notification is
     /// usually noise.
     pub notify_on_push: bool,
+    /// Also look for unpushed commits on other branches, and for stashes.
+    pub check_other_branches: bool,
     pub launch_at_login: bool,
     pub theme: ThemePreference,
     pub git_executable: PathBuf,
@@ -48,6 +50,7 @@ impl Default for Settings {
             refresh_on_wake: true,
             notifications_enabled: false,
             notify_on_push: false,
+            check_other_branches: true,
             launch_at_login: false,
             theme: ThemePreference::System,
             git_executable: PathBuf::from("/usr/bin/git"),
@@ -419,6 +422,7 @@ mod tests {
                 refresh_on_wake: false,
                 notifications_enabled: true,
                 notify_on_push: true,
+                check_other_branches: false,
                 launch_at_login: true,
                 theme: ThemePreference::Dark,
                 git_executable: PathBuf::from("/opt/homebrew/bin/git"),
@@ -480,6 +484,7 @@ mod tests {
         assert!(loaded.value.settings.refresh_on_wake);
         assert!(!loaded.value.settings.notifications_enabled);
         assert!(!loaded.value.settings.notify_on_push);
+        assert!(loaded.value.settings.check_other_branches);
         assert!(!loaded.value.settings.launch_at_login);
         assert_eq!(loaded.value.settings.theme, ThemePreference::System);
         assert_eq!(

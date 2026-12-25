@@ -115,7 +115,8 @@ screenshot with `screencapture -l <window id>`.
 **+ → Add Local Folder…** (in the panel's left rail) recursively imports Git working trees beneath the
 selected local folder. Discovery does not follow symlinks, stops descending
 after finding a repository root, and skips (and counts) subfolders it cannot
-read. A scan shows its progress and can be canceled.
+read. It also skips large tool folders such as `node_modules`, `.cache`, and
+`Library`; to monitor a repository inside one, add that folder itself. A scan shows its progress and can be canceled.
 
 **+ → Add SSH Computer…** opens a small window. Enter a destination accepted by
 OpenSSH, such as `workstation` or `user@host` (an optional leading `ssh ` is removed),

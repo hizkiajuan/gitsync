@@ -3437,7 +3437,7 @@ mod tests {
     #[test]
     fn stash_hints_say_how_old_and_where() {
         let now = UNIX_EPOCH + Duration::from_secs(100 * 86_400);
-        let stashes = |count, days| StashSummary {
+        let stashes = |count, days: u64| StashSummary {
             count,
             newest_at: now - Duration::from_secs(days * 86_400),
         };

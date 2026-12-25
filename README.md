@@ -115,7 +115,8 @@ screenshot with `screencapture -l <window id>`.
 **+ → Add Local Folder…** (in the panel's left rail) recursively imports Git working trees beneath the
 selected local folder. Discovery does not follow symlinks, stops descending
 after finding a repository root, and skips (and counts) subfolders it cannot
-read. A scan shows its progress and can be canceled.
+read. It also skips large tool folders such as `node_modules`, `.cache`, and
+`Library`; to monitor a repository inside one, add that folder itself. A scan shows its progress and can be canceled.
 
 **+ → Add SSH Computer…** opens a small window. Enter a destination accepted by
 OpenSSH, such as `workstation` or `user@host` (an optional leading `ssh ` is removed),
@@ -188,6 +189,10 @@ For each selected working tree, GitSync:
 Uncommitted files are shown separately and never count as commits to push.
 Background checks set `GIT_OPTIONAL_LOCKS=0`, so `git status` never takes
 `index.lock` and cannot collide with your own commits.
+
+A repository's own Git configuration can name programs for Git to run. GitSync turns off its hooks and its file system monitor for every check, and a fetch never starts Git's background maintenance or fetches submodules.
+
+When the remote cannot be reached, GitSync counts your commits against the last fetched upstream, so new local commits still show as **Push**. When an SSH computer cannot be reached, its repositories keep their last known status and turn gray.
 
 The panel uses six states:
 

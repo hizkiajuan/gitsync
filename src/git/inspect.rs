@@ -7,6 +7,10 @@ use crate::domain::{ErrorKind, Upstream, WorkingTreeState};
 use super::command::{CancellationToken, CommandOutput, CommandRunner};
 use super::{GitError, command_error, failed_output};
 
+/// Room for tens of thousands of changed files, for example after a formatter
+/// ran over a large repository.
+const STATUS_OUTPUT_LIMIT: usize = 8 * 1024 * 1024;
+
 const UPSTREAM_FORMAT: &str = "%(upstream)%00%(upstream:remotename)%00%(upstream:remoteref)";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -164,7 +168,7 @@ fn working_tree_state(
     cancellation: &CancellationToken,
 ) -> Result<WorkingTreeState, GitError> {
     let output = run(
-        runner,
+        &runner.with_output_limit(STATUS_OUTPUT_LIMIT),
         Some(root),
         ["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
         cancellation,
@@ -219,8 +223,10 @@ fn parse_porcelain(output: &[u8]) -> Result<WorkingTreeState, GitError> {
             }
         }
 
+        // A renamed or copied entry is followed by its old path. The working
+        // tree column has one too, for a file moved and then `git add -N`.
         index += 1;
-        if matches!(x, b'R' | b'C') {
+        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
             index += 1;
         }
     }
@@ -305,6 +311,20 @@ mod tests {
                 modified: 1,
                 conflicted: 1,
                 untracked: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn a_rename_in_the_working_tree_skips_the_old_path() {
+        let state = parse_porcelain(b" R new-name\0ab\0 M modified\0")
+            .expect("a working tree rename should parse");
+
+        assert_eq!(
+            state,
+            WorkingTreeState {
+                modified: 2,
+                ..WorkingTreeState::default()
             }
         );
     }

@@ -26,6 +26,25 @@ use crate::domain::{
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_DIAGNOSTIC_BYTES: usize = 4 * 1024;
 
+/// What Git, curl and OpenSSH print when a host cannot be reached right now.
+/// The wording differs between macOS, Linux and curl versions.
+const UNREACHABLE_MESSAGES: [&str; 14] = [
+    "could not resolve host",
+    "network is unreachable",
+    "network is down",
+    "no route to host",
+    "host is down",
+    "connection refused",
+    "connection reset",
+    "connection closed by",
+    "timed out",
+    "not responding",
+    "couldn't connect to server",
+    "could not connect to server",
+    "kex_exchange_identification",
+    "requested url returned error: 5",
+];
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FetchMode {
     Allowed,
@@ -203,6 +222,17 @@ fn refresh_sync_state(
 ) -> RepositorySnapshot {
     let local = match inspect_local(selected_path, runner, cancellation) {
         Ok(local) => local,
+        // An SSH computer that cannot be reached says nothing about its
+        // repositories, so what was last known about them stays.
+        Err(error)
+            if runner.is_remote()
+                && matches!(
+                    error.kind,
+                    ErrorKind::NetworkUnavailable | ErrorKind::Timeout
+                ) =>
+        {
+            return fetch_failed_snapshot(previous.cloned().unwrap_or_default(), previous, error);
+        }
         Err(error) => return unavailable_snapshot(error),
     };
     let scanned_at = SystemTime::now();
@@ -270,21 +300,26 @@ fn refresh_sync_state(
             OsString::from("fetch"),
             OsString::from("--no-tags"),
             OsString::from("--no-write-fetch-head"),
+            OsString::from("--no-recurse-submodules"),
             OsString::from("--"),
             OsString::from(&upstream.remote),
             OsString::from(refspec),
         ],
         cancellation,
     );
-    match fetch_output {
-        Ok(output) if output.status.success() => {}
-        Ok(output) => {
-            let error = failed_output(output, ErrorKind::UnknownGitFailure);
-            return fetch_failed_snapshot(snapshot, previous, error);
+    let fetch_error = match fetch_output {
+        Ok(output) if output.status.success() => None,
+        Ok(output) => Some(failed_output(output, ErrorKind::UnknownGitFailure)),
+        Err(error) => Some(command_error(error)),
+    };
+    if let Some(error) = fetch_error {
+        let mut snapshot = fetch_failed_snapshot(snapshot, previous, error);
+        // Commits made while the remote is out of reach still need a push, so
+        // count against the last fetched upstream instead of keeping old counts.
+        if let Ok(synchronization) = calculate_synchronization(&local.root, runner, cancellation) {
+            snapshot.synchronization = Some(synchronization);
         }
-        Err(error) => {
-            return fetch_failed_snapshot(snapshot, previous, command_error(error));
-        }
+        return snapshot;
     }
 
     let refreshed_local = match inspect_local(selected_path, runner, cancellation) {
@@ -462,17 +497,14 @@ fn command_error(error: CommandError) -> GitError {
 fn failed_output(output: CommandOutput, default_kind: ErrorKind) -> GitError {
     let diagnostic = String::from_utf8_lossy(&output.stderr);
     let lower = diagnostic.to_ascii_lowercase();
+    let says_any = |messages: &[&str]| messages.iter().any(|message| lower.contains(message));
     let kind = if lower.contains("authentication failed")
         || lower.contains("permission denied (publickey")
         || lower.contains("could not read username")
         || lower.contains("terminal prompts disabled")
     {
         ErrorKind::AuthenticationRequired
-    } else if lower.contains("could not resolve host")
-        || lower.contains("network is unreachable")
-        || lower.contains("connection timed out")
-        || lower.contains("couldn't connect to server")
-    {
+    } else if says_any(&UNREACHABLE_MESSAGES) {
         ErrorKind::NetworkUnavailable
     } else if lower.contains("couldn't find remote ref") {
         ErrorKind::UpstreamGone
@@ -535,7 +567,49 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
 
-    use super::{CancellationToken, git_version, sanitize_diagnostic};
+    use super::{
+        CancellationToken, CommandOutput, ErrorKind, failed_output, git_version,
+        sanitize_diagnostic,
+    };
+
+    fn kind_of(stderr: &str) -> ErrorKind {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        failed_output(
+            CommandOutput {
+                status: std::process::ExitStatus::from_raw(128 << 8),
+                stdout: Vec::new(),
+                stderr: stderr.as_bytes().to_vec(),
+                stderr_truncated: false,
+            },
+            ErrorKind::UnknownGitFailure,
+        )
+        .kind
+    }
+
+    #[test]
+    fn unreachable_hosts_are_network_errors_on_every_platform() {
+        for message in [
+            "ssh: connect to host github.com port 22: Operation timed out",
+            "ssh: connect to host build-box port 22: Connection refused",
+            "ssh: connect to host build-box port 22: No route to host",
+            "ssh: connect to host build-box port 22: Host is down",
+            "ssh: Could not resolve hostname build-box: nodename nor servname provided",
+            "Connection closed by 10.0.0.4 port 22",
+            "fatal: unable to access 'https://github.com/a/b/': Failed to connect to github.com port 443 after 3 ms: Could not connect to server",
+            "fatal: unable to access 'https://github.com/a/b/': The requested URL returned error: 503",
+        ] {
+            assert_eq!(kind_of(message), ErrorKind::NetworkUnavailable, "{message}");
+        }
+        assert_eq!(
+            kind_of("git@github.com: Permission denied (publickey)."),
+            ErrorKind::AuthenticationRequired
+        );
+        assert_eq!(
+            kind_of("ERROR: Repository not found."),
+            ErrorKind::UnknownGitFailure
+        );
+    }
 
     #[test]
     fn redacts_url_userinfo() {

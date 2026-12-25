@@ -11,8 +11,10 @@ use crate::domain::ErrorKind;
 const MAX_DISCOVERED_REPOSITORIES: usize = 1_000;
 
 /// Folders that never hold a user's own working trees but can be very large.
-/// Remote discovery prunes them so a scan of a home folder stays fast.
-const REMOTE_PRUNED_DIRECTORIES: &[&str] = &[
+/// Discovery skips them so a scan of a home folder stays fast, and so macOS
+/// does not ask for access to other apps' data in `Library`. Selecting one of
+/// them still scans it.
+const PRUNED_DIRECTORIES: &[&str] = &[
     "node_modules",
     ".cache",
     ".npm",
@@ -163,7 +165,10 @@ pub fn discover_local_repositories(
             let Ok(file_type) = entry.file_type() else {
                 continue;
             };
-            if file_type.is_dir() && !file_type.is_symlink() {
+            let pruned = PRUNED_DIRECTORIES
+                .iter()
+                .any(|name| entry.file_name() == OsStr::new(name));
+            if file_type.is_dir() && !file_type.is_symlink() && !pruned {
                 pending.push(entry.path());
             }
         }
@@ -196,7 +201,7 @@ pub fn discover_remote_repositories(
         OsString::from("d"),
         OsString::from("\\("),
     ];
-    for (index, name) in REMOTE_PRUNED_DIRECTORIES.iter().enumerate() {
+    for (index, name) in PRUNED_DIRECTORIES.iter().enumerate() {
         if index > 0 {
             parts.push(OsString::from("-o"));
         }
@@ -359,6 +364,35 @@ mod tests {
                 fs::canonicalize(first).unwrap(),
                 fs::canonicalize(second).unwrap()
             ]
+        );
+    }
+
+    #[test]
+    fn local_discovery_skips_dependency_folders_unless_selected() {
+        let temporary = tempdir().unwrap();
+        let project = temporary.path().join("project");
+        let dependencies = temporary.path().join("node_modules");
+        let vendored = dependencies.join("vendored");
+        fs::create_dir_all(project.join(".git")).unwrap();
+        fs::create_dir_all(vendored.join(".git")).unwrap();
+        let discover = |folder: &Path| {
+            discover_local_repositories(
+                folder,
+                PathBuf::from("/usr/bin/git"),
+                Duration::from_secs(10),
+                &CancellationToken::default(),
+            )
+            .unwrap()
+            .repositories
+        };
+
+        assert_eq!(
+            discover(temporary.path()),
+            vec![fs::canonicalize(project).unwrap()]
+        );
+        assert_eq!(
+            discover(&dependencies),
+            vec![fs::canonicalize(vendored).unwrap()]
         );
     }
 

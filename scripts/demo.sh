@@ -129,6 +129,23 @@ for line in open(repos_file):
 json.dump({"schema_version": 1, "settings": {}, "repositories": records}, open(out, "w"), indent=2)
 PY
 
+# Commits on a branch that is not checked out and was never pushed.
+branch() { # branch <dir> <name> <count>
+    g -C "$1" switch -q -c "$2" origin/main
+    i=0
+    while [ $i -lt "$3" ]; do i=$((i + 1)); commit "$1" "branch-$i.md" "Work $i on $2"; done
+    g -C "$1" switch -q main
+}
+
+branch "$demo/mac/Developer/recipe-box" feature/meal-plan 2
+if [ $use_host = 1 ]; then
+    branch "$demo/box/Git/status-page" feature/incident-feed 3
+    branch "$demo/box/Git/api-gateway" fix/timeouts 4
+    branch "$demo/box/Git/api-gateway" spike/grpc 1
+fi
+printf 'draft\n' >>"$demo/mac/Developer/dotfiles/README.md"
+g -C "$demo/mac/Developer/dotfiles" stash -q
+
 count=$(wc -l <"$demo/repos.txt" | tr -d ' ')
 echo "demo: $count repositories in $demo$( [ $use_host = 1 ] && echo " (this Mac and $host)")"
 if [ $open_app = 1 ]; then

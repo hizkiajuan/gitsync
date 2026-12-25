@@ -186,6 +186,8 @@ For each selected working tree, GitSync:
 4. runs `git rev-list --left-right --count HEAD...@{upstream}`; and
 5. maps the exact counts to Up to date, Push needed, Pull needed, or Diverged.
 
+It then lists the other local branches and any stashes (see [Other branches and stashes](#other-branches-and-stashes)).
+
 Uncommitted files are shown separately and never count as commits to push.
 Background checks set `GIT_OPTIONAL_LOCKS=0`, so `git status` never takes
 `index.lock` and cannot collide with your own commits.
@@ -196,7 +198,8 @@ When the remote cannot be reached, GitSync counts your commits against the last 
 
 The panel uses six states:
 
-- **Action** (amber): commits to push or pull, or a diverged branch. Known
+- **Action** (amber): commits to push or pull, a diverged branch, or commits on
+  another branch that are on no remote. Known
   counts stay actionable even when the remote cannot be reached right now.
 - **Problem** (red): something you must fix, such as missing credentials, no
   upstream, a detached HEAD, or an upstream branch that was deleted on the
@@ -224,6 +227,19 @@ session in that folder, and ⌘C to copy its path.
 Hover a status pill to see what the state means and what to do next, for
 example the `git push -u` command for a branch with no upstream.
 
+### Other branches and stashes
+
+A repository can look up to date while commits sit on a branch you are not on. Each check also looks at the other local branches and counts the commits that are on no remote. A row with such branches moves to **Action** and shows an amber chip such as **2 branches**; hover it or select the row to see their names and how many commits each has. The push totals in the menu bar and under **Sync health** include those commits.
+
+- A branch whose remote branch was deleted does not count, because that usually means its pull request merged.
+- Commits shared by several branches count once.
+- GitSync compares with what Git last fetched or pushed. It does not fetch the other branches.
+- Paused repositories show no chips.
+
+Stashes get a gray chip such as **1 stash**, which never makes a repository need attention. Hover it to see how old the newest stash is.
+
+This takes one to three local Git commands per check (`git for-each-ref`, and `git log` only when there is something to count) and only reads. Turn it off with **Settings → General → Look at other branches**.
+
 ### Open pull requests
 
 When the [GitHub CLI](https://cli.github.com) (`gh`) is installed and signed
@@ -240,7 +256,7 @@ lookup fails, the last known count stays.
 ## Settings and privacy
 
 Settings has three tabs: **General** (fetch, check interval including Manual,
-wake refresh, notifications, launch at login, appearance), **Repositories**
+wake refresh, other branches, notifications, launch at login, appearance), **Repositories**
 (rename repositories and computers in place, pause, open, copy path,
 remove), and **Advanced** (Git
 executable, command timeout, diagnostics, about, and a danger zone with

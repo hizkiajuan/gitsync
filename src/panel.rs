@@ -25,13 +25,13 @@ use uuid::Uuid;
 
 use gitsync::domain::{
     ErrorKind, Freshness, OfflineReason, PullRequestSummary, RepositoryIssue, RepositorySnapshot,
-    StaleReason, SynchronizationState, WorkingTreeState,
+    StaleReason, StashSummary, SynchronizationState, UnpushedBranch, WorkingTreeState,
 };
 use gitsync::persistence::ThemePreference;
 
 use crate::app::{
-    AppModel, NoticeTone, RepositoryCategory, RepositoryGroup, RepositoryRow, issue_is_problem,
-    repository_group_key,
+    AppModel, NoticeTone, RepositoryCategory, RepositoryGroup, RepositoryRow, checked_out_category,
+    issue_is_problem, repository_group_key,
 };
 use crate::macos;
 use crate::modal;
@@ -71,7 +71,8 @@ const HEALTH_HEIGHT: f32 = 80.0;
 const BANNER_HEIGHT: f32 = 38.0;
 const SECTION_HEADER_HEIGHT: f32 = 54.0;
 const ROW_HEIGHT: f32 = 54.0;
-const DETAIL_ROW_HEIGHT: f32 = 86.0;
+/// Added for each line of guidance under the selected row.
+const DETAIL_HEIGHT: f32 = 32.0;
 const SHOW_MORE_HEIGHT: f32 = 26.0;
 /// Rows a section shows before "Show N more".
 const SECTION_ROW_LIMIT: usize = 5;
@@ -566,7 +567,10 @@ impl Stats {
             RepositoryCategory::Paused => self.paused += 1,
         }
         if !row.paused {
-            self.push = self.push.saturating_add(row.ahead);
+            self.push = self
+                .push
+                .saturating_add(row.ahead)
+                .saturating_add(row.other_branch_commits);
             self.pull = self.pull.saturating_add(row.behind);
         }
         if let Some(summary) = row.pull_requests {
@@ -822,11 +826,13 @@ impl PanelContent {
                     .rows
                     .iter()
                     .map(|row| {
-                        if Some(row.id) == self.selected && row.has_detail() {
-                            DETAIL_ROW_HEIGHT
+                        let details = if Some(row.id) == self.selected {
+                            usize::from(row.has_detail())
+                                + usize::from(row.other_branches_detail.is_some())
                         } else {
-                            ROW_HEIGHT
-                        }
+                            0
+                        };
+                        ROW_HEIGHT + details as f32 * DETAIL_HEIGHT
                     })
                     .sum::<f32>();
                 if section.limited {
@@ -877,6 +883,13 @@ enum PrimaryAction {
     Resume,
 }
 
+/// A small label beside the status pill, with the text shown on hover.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Chip {
+    label: String,
+    hint: String,
+}
+
 #[derive(Clone)]
 struct RowView {
     id: Uuid,
@@ -889,8 +902,15 @@ struct RowView {
     /// What the status pill means and what to do next, shown on hover.
     status_hint: String,
     detail: String,
+    /// Where the row is listed.
     category: RepositoryCategory,
+    /// The state of the checked-out branch, which the status pill shows.
+    checked_out: RepositoryCategory,
     pull_requests: Option<PullRequestSummary>,
+    other_branches: Option<Chip>,
+    other_branches_detail: Option<String>,
+    other_branch_commits: u32,
+    stashes: Option<Chip>,
     ahead: u32,
     behind: u32,
     last_checked: Option<SystemTime>,
@@ -903,7 +923,16 @@ struct RowView {
 impl RowView {
     fn from_row(row: &RepositoryRow, queued: bool) -> Self {
         let snapshot = &row.snapshot;
-        let category = row.category();
+        let paused = row.record.paused;
+        let checked_out = checked_out_category(paused, snapshot);
+        let ssh_destination = row.record.ssh_destination.as_deref();
+        // A paused repository stays quiet, so it shows nothing it last knew.
+        let other_branches: &[UnpushedBranch] = if paused {
+            &[]
+        } else {
+            &snapshot.other_branches
+        };
+        let stashes = snapshot.stashes.filter(|_| !paused);
         let (ahead, behind) = match snapshot.synchronization {
             Some(SynchronizationState::Ahead { count }) => (count, 0),
             Some(SynchronizationState::Behind { count }) => (0, count),
@@ -917,15 +946,20 @@ impl RowView {
             ssh_destination: row.record.ssh_destination.clone(),
             group_key: repository_group_key(row.record.ssh_destination.as_deref()),
             branch_line: branch_line(snapshot),
-            status: pill_label(category, snapshot),
-            status_hint: pill_hint(category, snapshot),
-            detail: detail(category, snapshot, row.record.ssh_destination.as_deref()),
-            category,
+            status: pill_label(checked_out, snapshot),
+            status_hint: pill_hint(checked_out, snapshot),
+            detail: detail(checked_out, snapshot, ssh_destination),
+            category: row.category(),
+            checked_out,
             pull_requests: snapshot.pull_requests,
+            other_branches: other_branches_chip(other_branches),
+            other_branches_detail: other_branches_detail(other_branches),
+            other_branch_commits: snapshot.other_branch_commits(),
+            stashes: stashes.map(|stashes| stash_chip(stashes, ssh_destination, SystemTime::now())),
             ahead,
             behind,
             last_checked: snapshot.local_scanned_at,
-            paused: row.record.paused,
+            paused,
             network_access_allowed: row.record.network_access_allowed,
             refreshing: row.refreshing,
             queued,
@@ -937,11 +971,20 @@ impl RowView {
     fn has_detail(&self) -> bool {
         !self.detail.is_empty()
             && matches!(
-                self.category,
+                self.checked_out,
                 RepositoryCategory::Problem
                     | RepositoryCategory::Uncommitted
                     | RepositoryCategory::Unverified
             )
+    }
+
+    /// Whether the status pill says something the branch chip does not. "Up
+    /// to date" beside unpushed commits would contradict it.
+    fn shows_status(&self) -> bool {
+        self.refreshing
+            || self.queued
+            || self.other_branches.is_none()
+            || self.checked_out != RepositoryCategory::Current
     }
 
     fn primary_action(&self) -> Option<PrimaryAction> {
@@ -1815,9 +1858,10 @@ fn render_row(
         (
             row.status.clone(),
             row.status_hint.clone(),
-            status_color(row.category, theme),
+            status_color(row.checked_out, theme),
         )
     };
+    let show_status = row.shows_status();
     let pull_requests = row.pull_requests.filter(|summary| summary.total() > 0);
     let secondary = match (&row.ssh_destination, overview) {
         (Some(destination), true) => format!("{destination} · {}", row.branch_line),
@@ -1877,13 +1921,33 @@ fn render_row(
                                 panel,
                             ))
                         })
-                        .child(status_pill(
-                            format!("status-{repository_id}"),
-                            status,
-                            status_hint,
-                            status_color,
-                            panel,
-                        )),
+                        .when_some(row.stashes.clone(), |this, chip| {
+                            this.child(status_pill(
+                                format!("stashes-{repository_id}"),
+                                chip.label,
+                                chip.hint,
+                                theme.muted_foreground,
+                                panel,
+                            ))
+                        })
+                        .when_some(row.other_branches.clone(), |this, chip| {
+                            this.child(status_pill(
+                                format!("other-branches-{repository_id}"),
+                                chip.label,
+                                chip.hint,
+                                theme.warning,
+                                panel,
+                            ))
+                        })
+                        .when(show_status, |this| {
+                            this.child(status_pill(
+                                format!("status-{repository_id}"),
+                                status,
+                                status_hint,
+                                status_color,
+                                panel,
+                            ))
+                        }),
                 ),
         )
         .child(
@@ -1921,10 +1985,23 @@ fn render_row(
                     .pt_0p5()
                     .text_secondary()
                     .whitespace_normal()
-                    .text_color(detail_color(row.category, theme))
+                    .text_color(detail_color(row.checked_out, theme))
                     .child(row.detail.clone()),
             )
         })
+        .when_some(
+            row.other_branches_detail.clone().filter(|_| selected),
+            |this, detail| {
+                this.child(
+                    div()
+                        .pt_0p5()
+                        .text_secondary()
+                        .whitespace_normal()
+                        .text_color(theme.muted_foreground)
+                        .child(detail),
+                )
+            },
+        )
         .into_any_element()
 }
 
@@ -2477,6 +2554,94 @@ fn plural<'a>(count: u32, singular: &'a str, plural: &'a str) -> &'a str {
 }
 
 /// `1 open PR` or `3 open PRs`.
+/// How many branches a hint or a row names before it only counts them.
+const NAMED_BRANCHES: usize = 4;
+
+fn other_branches_chip(branches: &[UnpushedBranch]) -> Option<Chip> {
+    match branches {
+        [] => None,
+        [branch] => Some(Chip {
+            label: "1 branch".to_owned(),
+            hint: if branch.commits == 1 {
+                format!(
+                    "{} has 1 commit that is on no remote. Push that branch to keep it safe",
+                    branch.name
+                )
+            } else {
+                format!(
+                    "{} has {} commits that are on no remote. Push that branch to keep them safe",
+                    branch.name, branch.commits
+                )
+            },
+        }),
+        many => Some(Chip {
+            label: format!("{} branches", many.len()),
+            hint: format!(
+                "{} branches have commits that are on no remote: {}. Push them to keep them safe",
+                many.len(),
+                branch_list(many)
+            ),
+        }),
+    }
+}
+
+/// The line under a selected row that names its other branches.
+fn other_branches_detail(branches: &[UnpushedBranch]) -> Option<String> {
+    match branches {
+        [] => None,
+        [branch] if branch.commits == 1 => {
+            Some(format!("1 commit on {} is on no remote", branch.name))
+        }
+        [branch] => Some(format!(
+            "{} commits on {} are on no remote",
+            branch.commits, branch.name
+        )),
+        many => Some(format!("Not on any remote: {}", branch_list(many))),
+    }
+}
+
+/// `fix/timeouts (4), spike/grpc (1) and 2 more`.
+fn branch_list(branches: &[UnpushedBranch]) -> String {
+    let named = branches
+        .iter()
+        .take(NAMED_BRANCHES)
+        .map(|branch| format!("{} ({})", branch.name, branch.commits))
+        .collect::<Vec<_>>()
+        .join(", ");
+    match branches.len().saturating_sub(NAMED_BRANCHES) {
+        0 => named,
+        more => format!("{named} and {more} more"),
+    }
+}
+
+fn stash_chip(stashes: StashSummary, ssh_destination: Option<&str>, now: SystemTime) -> Chip {
+    let days = now
+        .duration_since(stashes.newest_at)
+        .unwrap_or_default()
+        .as_secs()
+        / 86_400;
+    let age = match days {
+        0 => "the last 24 hours".to_owned(),
+        1 => "1 day ago".to_owned(),
+        days => format!("{days} days ago"),
+    };
+    let place = ssh_destination.unwrap_or("this computer");
+    if stashes.count == 1 {
+        Chip {
+            label: "1 stash".to_owned(),
+            hint: format!("1 stash from {age}. It is only on {place}"),
+        }
+    } else {
+        Chip {
+            label: format!("{} stashes", stashes.count),
+            hint: format!(
+                "{} stashes, the newest from {age}. They are only on {place}",
+                stashes.count
+            ),
+        }
+    }
+}
+
 fn pull_requests_label(count: u32) -> String {
     match count {
         1 => "1 open PR".to_owned(),
@@ -3208,6 +3373,94 @@ mod tests {
         assert_eq!(pull_requests_label(stats.pull_requests), "6 open PRs");
     }
 
+    #[test]
+    fn other_branches_are_named_and_counted() {
+        let branch = |name: &str, commits| UnpushedBranch {
+            name: name.to_owned(),
+            commits,
+        };
+        assert_eq!(other_branches_chip(&[]), None);
+        assert_eq!(other_branches_detail(&[]), None);
+
+        let one = [branch("feature/incident-feed", 3)];
+        assert_eq!(
+            other_branches_chip(&one),
+            Some(Chip {
+                label: "1 branch".to_owned(),
+                hint: "feature/incident-feed has 3 commits that are on no remote. \
+                       Push that branch to keep them safe"
+                    .to_owned(),
+            })
+        );
+        assert_eq!(
+            other_branches_detail(&one).as_deref(),
+            Some("3 commits on feature/incident-feed are on no remote")
+        );
+
+        let two = [branch("fix/timeouts", 4), branch("spike/grpc", 1)];
+        assert_eq!(
+            other_branches_chip(&two).map(|chip| chip.label).as_deref(),
+            Some("2 branches")
+        );
+        assert_eq!(
+            other_branches_detail(&two).as_deref(),
+            Some("Not on any remote: fix/timeouts (4), spike/grpc (1)")
+        );
+        let six: Vec<_> = ["a", "b", "c", "d", "e", "f"]
+            .map(|name| branch(name, 1))
+            .into();
+        assert_eq!(branch_list(&six), "a (1), b (1), c (1), d (1) and 2 more");
+    }
+
+    #[test]
+    fn a_branch_chip_replaces_up_to_date_and_adds_to_the_push_total() {
+        let mut row = test_row("status-page", RepositoryCategory::Current);
+        assert!(row.shows_status());
+        row.category = RepositoryCategory::Actionable;
+        row.other_branches = other_branches_chip(&[UnpushedBranch {
+            name: "spike".to_owned(),
+            commits: 3,
+        }]);
+        row.other_branch_commits = 3;
+        assert!(!row.shows_status());
+
+        let mut stats = Stats::default();
+        stats.add(&row);
+        assert_eq!((stats.action, stats.push), (1, 3));
+        row.checked_out = RepositoryCategory::Uncommitted;
+        assert!(row.shows_status());
+        row.paused = true;
+        stats.add(&row);
+        assert_eq!(stats.push, 3);
+    }
+
+    #[test]
+    fn stash_hints_say_how_old_and_where() {
+        let now = UNIX_EPOCH + Duration::from_secs(100 * 86_400);
+        let stashes = |count, days| StashSummary {
+            count,
+            newest_at: now - Duration::from_secs(days * 86_400),
+        };
+        assert_eq!(
+            stash_chip(stashes(1, 12), None, now),
+            Chip {
+                label: "1 stash".to_owned(),
+                hint: "1 stash from 12 days ago. It is only on this computer".to_owned(),
+            }
+        );
+        assert_eq!(
+            stash_chip(stashes(2, 1), Some("build-box"), now),
+            Chip {
+                label: "2 stashes".to_owned(),
+                hint: "2 stashes, the newest from 1 day ago. They are only on build-box".to_owned(),
+            }
+        );
+        assert_eq!(
+            stash_chip(stashes(1, 0), None, now).hint,
+            "1 stash from the last 24 hours. It is only on this computer"
+        );
+    }
+
     fn test_row(name: &str, category: RepositoryCategory) -> RowView {
         RowView {
             id: Uuid::new_v4(),
@@ -3220,7 +3473,12 @@ mod tests {
             status_hint: String::new(),
             detail: String::new(),
             category,
+            checked_out: category,
             pull_requests: None,
+            other_branches: None,
+            other_branches_detail: None,
+            other_branch_commits: 0,
+            stashes: None,
             ahead: 0,
             behind: 0,
             last_checked: None,

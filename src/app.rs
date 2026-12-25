@@ -179,7 +179,26 @@ impl RepositoryRow {
     }
 }
 
+/// Where a repository belongs in the list. Commits that exist only on this
+/// computer need action, whichever branch they are on.
 pub(crate) fn category_for(paused: bool, snapshot: &RepositorySnapshot) -> RepositoryCategory {
+    match checked_out_category(paused, snapshot) {
+        RepositoryCategory::Uncommitted
+        | RepositoryCategory::Unverified
+        | RepositoryCategory::Current
+            if !snapshot.other_branches.is_empty() =>
+        {
+            RepositoryCategory::Actionable
+        }
+        category => category,
+    }
+}
+
+/// The state of the checked-out branch and its files alone.
+pub(crate) fn checked_out_category(
+    paused: bool,
+    snapshot: &RepositorySnapshot,
+) -> RepositoryCategory {
     if paused {
         return RepositoryCategory::Paused;
     }
@@ -869,6 +888,29 @@ impl AppModel {
         self.publish(cx);
     }
 
+    pub fn check_other_branches(&self) -> bool {
+        self.config.settings.check_other_branches
+    }
+
+    pub fn set_check_other_branches(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.config.settings.check_other_branches == enabled {
+            return;
+        }
+        self.config.settings.check_other_branches = enabled;
+        if enabled {
+            self.refresh_all(cx);
+        } else {
+            for row in &mut self.repositories {
+                forget_other_work(&mut row.snapshot);
+            }
+            for snapshot in self.cache.snapshots.values_mut() {
+                forget_other_work(snapshot);
+            }
+        }
+        self.persist();
+        self.publish(cx);
+    }
+
     pub fn set_notifications_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.config.settings.notifications_enabled == enabled {
             return;
@@ -939,6 +981,7 @@ impl AppModel {
              Refresh interval: {} seconds\n\
              Refresh on wake: {}\n\
              Remote fetch: {}\n\
+             Other branches: {}\n\
              Fetch timeout: {} seconds\n\
              Git executable: {}\n\
              Tested Git version: {}\n\
@@ -965,6 +1008,7 @@ impl AppModel {
             self.refresh_interval_seconds(),
             enabled_label(self.refresh_on_wake()),
             enabled_label(self.fetch_enabled()),
+            enabled_label(self.check_other_branches()),
             self.fetch_timeout_seconds(),
             self.git_executable().display(),
             self.tested_git_version
@@ -1062,6 +1106,9 @@ impl AppModel {
             // the latest refresh failed. Keep their known commit counts visible
             // instead of turning the menu bar into zeroes until a fresh fetch.
             if !row.record.paused {
+                summary.push = summary
+                    .push
+                    .saturating_add(row.snapshot.other_branch_commits());
                 match row.snapshot.synchronization {
                     Some(SynchronizationState::Ahead { count }) => {
                         summary.push = summary.push.saturating_add(count);
@@ -1824,7 +1871,7 @@ impl AppModel {
         &mut self,
         repository_id: Uuid,
         sequence: u64,
-        snapshot: RepositorySnapshot,
+        mut snapshot: RepositorySnapshot,
         cx: &mut Context<Self>,
     ) {
         let Some(row) = self
@@ -1846,6 +1893,11 @@ impl AppModel {
             .take()
             .map(|started| started.elapsed().as_millis())
             .unwrap_or_default();
+
+        // The setting can be turned off while a check runs.
+        if !self.config.settings.check_other_branches {
+            forget_other_work(&mut snapshot);
+        }
 
         // A canceled refresh says nothing about the repository. Keep the last
         // real result instead of flashing a failure until the re-run ends.
@@ -1991,6 +2043,7 @@ impl AppModel {
             fetch_mode,
             timeout: Duration::from_secs(self.config.settings.fetch_timeout_seconds),
             github_cli: find_github_cli(),
+            other_branches: self.config.settings.check_other_branches,
         }
     }
 
@@ -2329,6 +2382,11 @@ fn normalized_display_name(name: &str) -> Option<String> {
     (!normalized.is_empty()).then(|| normalized.chars().take(80).collect())
 }
 
+fn forget_other_work(snapshot: &mut RepositorySnapshot) {
+    snapshot.other_branches.clear();
+    snapshot.stashes = None;
+}
+
 fn refresh_priority(category: RepositoryCategory) -> u8 {
     match category {
         RepositoryCategory::Actionable => 0,
@@ -2488,7 +2546,7 @@ fn install_dark_palette(cx: &mut App) {
     set(&mut colors.input, "#343436");
     set(&mut colors.ring, "#5c5c5d");
     set(&mut colors.muted, "#2b2b2d");
-    set(&mut colors.muted_foreground, "#888888");
+    set(&mut colors.muted_foreground, "#999999");
     set(&mut colors.accent, "#2e2e30");
     set(&mut colors.accent_foreground, "#ededed");
     set(&mut colors.secondary, "#28282a");
@@ -2510,7 +2568,7 @@ fn install_dark_palette(cx: &mut App) {
     set(&mut colors.tab_bar_segmented, "#1c1c1e");
     set(&mut colors.tab_active, "#343436");
     set(&mut colors.tab_active_foreground, "#ededed");
-    set(&mut colors.tab_foreground, "#888888");
+    set(&mut colors.tab_foreground, "#999999");
     set(&mut colors.switch, "#3a3a3c");
     set(&mut colors.scrollbar_thumb, "#3a3a3c");
     set(&mut colors.success, "#bfff00");
@@ -2535,7 +2593,7 @@ pub(crate) fn follow_system_appearance(
 mod tests {
     use std::time::SystemTime;
 
-    use gitsync::domain::{SynchronizationState, WorkingTreeState};
+    use gitsync::domain::{StashSummary, UnpushedBranch, WorkingTreeState};
 
     use super::*;
 
@@ -2696,6 +2754,44 @@ mod tests {
         assert_eq!(groups[2].label, "This Mac");
         assert_eq!(groups[2].key, "local");
         assert!(groups[2].ssh_destination.is_none());
+    }
+
+    #[test]
+    fn unpushed_commits_on_other_branches_need_action() {
+        let mut snapshot = RepositorySnapshot {
+            synchronization: Some(SynchronizationState::UpToDate),
+            freshness: Freshness::Fresh {
+                fetched_at: SystemTime::now(),
+            },
+            stashes: Some(StashSummary {
+                count: 1,
+                newest_at: SystemTime::now(),
+            }),
+            ..RepositorySnapshot::default()
+        };
+        // A stash alone never needs attention.
+        assert_eq!(category_for(false, &snapshot), RepositoryCategory::Current);
+
+        snapshot.other_branches = vec![UnpushedBranch {
+            name: "spike".to_owned(),
+            commits: 3,
+        }];
+        assert_eq!(
+            category_for(false, &snapshot),
+            RepositoryCategory::Actionable
+        );
+        assert_eq!(
+            checked_out_category(false, &snapshot),
+            RepositoryCategory::Current
+        );
+        snapshot.working_tree.modified = 1;
+        assert_eq!(
+            category_for(false, &snapshot),
+            RepositoryCategory::Actionable
+        );
+        assert_eq!(category_for(true, &snapshot), RepositoryCategory::Paused);
+        snapshot.issue = Some(RepositoryIssue::DetachedHead);
+        assert_eq!(category_for(false, &snapshot), RepositoryCategory::Problem);
     }
 
     #[test]

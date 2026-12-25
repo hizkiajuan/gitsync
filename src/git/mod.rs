@@ -1,6 +1,7 @@
 mod command;
 mod discover;
 mod inspect;
+mod other_branches;
 mod pull_requests;
 
 use std::ffi::OsString;
@@ -16,6 +17,7 @@ pub use pull_requests::find_github_cli;
 
 use command::{CommandError, CommandOutput, CommandRunner};
 use inspect::{Head, LocalInspection, inspect_local};
+use other_branches::look_at_other_work;
 use pull_requests::{PullRequestLookup, look_up_pull_requests};
 
 use crate::domain::{
@@ -59,6 +61,8 @@ pub struct RefreshOptions {
     /// The GitHub CLI used to count open pull requests. `None` turns the
     /// lookup off.
     pub github_cli: Option<PathBuf>,
+    /// Also look for unpushed commits on other branches, and for stashes.
+    pub other_branches: bool,
 }
 
 impl Default for RefreshOptions {
@@ -68,6 +72,7 @@ impl Default for RefreshOptions {
             fetch_mode: FetchMode::Offline(OfflineReason::ConsentNotGranted),
             timeout: DEFAULT_TIMEOUT,
             github_cli: None,
+            other_branches: true,
         }
     }
 }
@@ -181,7 +186,42 @@ fn refresh_with_runner(
             }
         }
     }
+    if options.other_branches {
+        add_other_work(&mut snapshot, previous, cancellation, &runner);
+    } else {
+        snapshot.other_branches.clear();
+        snapshot.stashes = None;
+    }
     snapshot
+}
+
+/// Adds other branches and stashes to a snapshot of a repository that this
+/// check could read. Otherwise, or when Git fails, the last known ones stay.
+fn add_other_work(
+    snapshot: &mut RepositorySnapshot,
+    previous: Option<&RepositorySnapshot>,
+    cancellation: &CancellationToken,
+    runner: &CommandRunner,
+) {
+    if let Some(previous) = previous {
+        snapshot.other_branches.clone_from(&previous.other_branches);
+        snapshot.stashes = previous.stashes;
+    }
+    // An unreachable SSH computer returns the previous snapshot. Asking it
+    // again would only wait for another timeout.
+    let was_read =
+        snapshot.local_scanned_at != previous.and_then(|previous| previous.local_scanned_at);
+    let Some(root) = snapshot.root.as_ref().filter(|_| was_read) else {
+        return;
+    };
+    let head_is_compared = snapshot
+        .upstream
+        .as_ref()
+        .is_none_or(|upstream| upstream.remote != ".");
+    if let Ok(work) = look_at_other_work(root, head_is_compared, runner, cancellation) {
+        snapshot.other_branches = work.branches;
+        snapshot.stashes = work.stashes;
+    }
 }
 
 /// The fetch URL of `remote`, after `insteadOf` rewrites.
@@ -372,6 +412,8 @@ fn snapshot_from_local(local: &LocalInspection, scanned_at: SystemTime) -> Repos
         freshness: Freshness::Unchecked,
         issue: None,
         pull_requests: None,
+        other_branches: Vec::new(),
+        stashes: None,
     }
 }
 

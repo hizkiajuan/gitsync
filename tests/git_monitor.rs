@@ -3,7 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use gitsync::domain::{ErrorKind, Freshness, RepositoryIssue, StaleReason, SynchronizationState};
+use gitsync::domain::{
+    ErrorKind, Freshness, RepositoryIssue, StaleReason, SynchronizationState, UnpushedBranch,
+};
 use gitsync::git::{
     CancellationToken, FetchMode, RefreshOptions, refresh_remote_repository, refresh_repository,
 };
@@ -386,6 +388,91 @@ fn offline_mode_is_explicitly_stale() {
             reason: StaleReason::Offline(gitsync::domain::OfflineReason::ConsentNotGranted),
         }
     ));
+}
+
+#[test]
+fn commits_on_other_branches_and_stashes_are_found() {
+    let fixture = Fixture::new("monitored");
+    let repository = fixture.monitored.as_path();
+    // A signature check would add lines to the output of `git log`.
+    git(Some(repository), ["config", "log.showSignature", "true"]);
+    let branch = |name: &str, commits| UnpushedBranch {
+        name: name.to_owned(),
+        commits,
+    };
+
+    let clean = fixture.refresh(None);
+    assert!(clean.other_branches.is_empty());
+    assert_eq!(clean.stashes, None);
+
+    git(Some(repository), ["switch", "-c", "feature/feed"]);
+    commit_file(repository, "one.txt", "1\n", "one");
+    commit_file(repository, "two.txt", "2\n", "two");
+    // Stacked on feature/feed: the shared commits count once.
+    git(Some(repository), ["switch", "-c", "feature/stacked"]);
+    commit_file(repository, "three.txt", "3\n", "three");
+    git(Some(repository), ["switch", "-c", "pushed", "main"]);
+    commit_file(repository, "four.txt", "4\n", "four");
+    git(Some(repository), ["push", "-u", "origin", "pushed"]);
+    // Merged with a squash, then deleted on the remote.
+    git(Some(repository), ["switch", "-c", "merged", "main"]);
+    commit_file(repository, "five.txt", "5\n", "five");
+    git(Some(repository), ["push", "-u", "origin", "merged"]);
+    git(Some(repository), ["push", "origin", "--delete", "merged"]);
+    git(Some(repository), ["switch", "main"]);
+    fs::write(repository.join("tracked.txt"), "later\n").expect("change should be written");
+    git(Some(repository), ["stash"]);
+
+    let found = fixture.refresh(Some(&clean));
+    assert_eq!(
+        found.other_branches,
+        [branch("feature/feed", 2), branch("feature/stacked", 1)]
+    );
+    assert_eq!(found.other_branch_commits(), 3);
+    assert_eq!(found.stashes.map(|stashes| stashes.count), Some(1));
+    assert_eq!(found.synchronization, Some(SynchronizationState::UpToDate));
+
+    // The checked-out branch has its own status, so it is not listed too.
+    git(Some(repository), ["switch", "feature/feed"]);
+    let on_feature = fixture.refresh(Some(&found));
+    assert_eq!(on_feature.other_branches, [branch("feature/stacked", 1)]);
+
+    let turned_off = refresh_repository(
+        repository,
+        &RefreshOptions {
+            other_branches: false,
+            ..allowed_options()
+        },
+        Some(&found),
+        &CancellationToken::default(),
+    );
+    assert!(turned_off.other_branches.is_empty());
+    assert_eq!(turned_off.stashes, None);
+}
+
+#[test]
+fn a_branch_with_a_local_upstream_does_not_hide_unpushed_commits() {
+    let fixture = Fixture::new("monitored");
+    let repository = fixture.monitored.as_path();
+    commit_file(repository, "one.txt", "1\n", "one");
+    git(
+        Some(repository),
+        ["switch", "--track", "-c", "topic", "main"],
+    );
+
+    let snapshot = fixture.refresh(None);
+
+    assert_eq!(
+        snapshot.synchronization,
+        Some(SynchronizationState::UpToDate)
+    );
+    assert_eq!(
+        snapshot.other_branches,
+        [UnpushedBranch {
+            name: "main".to_owned(),
+            commits: 1,
+        }]
+    );
 }
 
 fn allowed_options() -> RefreshOptions {

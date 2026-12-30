@@ -51,4 +51,6 @@ jobs:
           tool: cargo-nextest,cargo-about
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo nextest run
-      - run: ./scripts/bundle.sh
+      # Pull requests skip the bundle to finish sooner; main and runs started by hand build it.
+      - if: github.event_name != 'pull_request'
+        run: ./scripts/bundle.sh

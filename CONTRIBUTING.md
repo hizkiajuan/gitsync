@@ -31,7 +31,8 @@ advisory checks), and `sccache` (set `RUSTC_WRAPPER=sccache`).
 
 ## Checks
 
-Every pull request must pass the same checks that CI runs:
+Every pull request must pass these checks. CI runs them too, except `bundle.sh`,
+which it runs on `main` after the merge, so run that one yourself:
 
 ```sh
 cargo fmt --check
